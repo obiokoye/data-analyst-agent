@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Data Analyst Agent</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,300..900&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="20" height="20"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" fill="none"/></svg>
+      </span>
+      <div>
+        <h1>Data Analyst Agent</h1>
+        <p class="sub">Ask questions about a CSV. The agent writes and runs pandas code.</p>
+      </div>
+    </div>
+    <span id="status" class="pill">Connecting…</span>
+  </header>
+
+  <main class="layout">
+    <aside class="panel" id="dataset-panel">
+      <h2>Dataset</h2>
+      <label class="drop" id="drop">
+        <input type="file" id="file" accept=".csv,text/csv" hidden>
+        <strong>Drop a CSV here</strong>
+        <span>or click to upload (max 10 MB)</span>
+      </label>
+      <button class="btn ghost" id="sample-btn" type="button">Use sample sales data</button>
+      <div id="dataset-info" hidden>
+        <div class="ds-head">
+          <span class="ds-name" id="ds-name"></span>
+          <span class="ds-meta" id="ds-meta"></span>
+        </div>
+        <ul class="columns" id="columns"></ul>
+        <details class="preview">
+          <summary>Preview first rows</summary>
+          <div class="table-wrap" id="preview"></div>
+        </details>
+      </div>
+      <p class="error" id="upload-error" hidden></p>
+    </aside>
+
+    <section class="chat">
+      <div class="thread" id="thread">
+        <div class="empty" id="empty">
+          <h2>What do you want to know?</h2>
+          <p>Load a CSV (or the sample sales data), then ask in plain English. You will see every line of code the agent runs, the table it produced and the chart it drew.</p>
+        </div>
+      </div>
+      <div class="suggestions" id="suggestions"></div>
+      <form class="composer" id="composer">
+        <input id="question" type="text" maxlength="500" autocomplete="off"
+               placeholder="Load a dataset to start" disabled>
+        <button class="btn primary" id="ask-btn" type="submit" disabled>Ask</button>
+      </form>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
