@@ -12,7 +12,7 @@
 
 - **Code-writing agent (code as a tool)**: instead of fixed tools like "sum column", the model gets one tool, `run_pandas`, and writes the analysis code itself. This is how ChatGPT's data analysis and similar products work.
 - **Self-correction loop**: when the code fails (`KeyError: 'Date'`), the error goes back to the model as the tool result, and it fixes the code and tries again. A `max_steps` limit stops runaway loops.
-- **Guardrails for model-written code**: an AST check blocks imports, dunder tricks (`__class__`), `eval`/`exec`/`open`, and pandas methods that read or write files (`read_*`, `to_csv`, ...). Code then runs in a separate process with limited built-ins and a timeout.
+- **Guardrails for model-written code**: an AST check blocks imports, dunder tricks (`__class__`), `eval`/`exec`/`open`, pandas and numpy functions that read or write files (`read_*`, `to_csv`, `np.loadtxt`, ...) and routes to `os` through library internals. Code then runs in a separate process with limited built-ins, no API keys in its environment, memory and CPU caps, and a timeout.
 - **Grounded answers**: the system prompt contains the real schema and first rows, and the model is told to report only numbers the tool returned.
 - **Swappable providers**: Gemini, Groq, OpenAI or Anthropic through one OpenAI-compatible client. Switch with a single `.env` value.
 - **Tests without API keys**: a fake client replays scripted model replies, so CI runs for free. The same fake powers demo mode.
@@ -57,14 +57,14 @@ No key? Leave `GEMINI_API_KEY` empty or set `DEMO_MODE=true`. The header shows *
 | `openai`       | `OPENAI_API_KEY`    | `gpt-4o-mini`             | ❌ |
 | `anthropic`    | `ANTHROPIC_API_KEY` | `claude-haiku-4-5`        | ❌ |
 
-Override the model with `LLM_MODEL=...` and the code time limit with `CODE_TIMEOUT=15` (seconds).
+Override the model with `LLM_MODEL=...`, the code time limit with `CODE_TIMEOUT=15` (seconds) and its memory cap with `CODE_MEMORY_MB=2048`.
 
 ## Project structure
 
 ```text
 analyst/
   agent.py       # the agent loop + run_pandas tool schema
-  sandbox.py     # AST safety check + run code in a separate process with a timeout
+  sandbox.py     # AST safety check + separate process: clean env, memory/CPU caps, timeout
   dataset.py     # CSV loading (10 MB limit) and the schema summary for the prompt
   providers.py   # provider config, demo-mode switch
   fake_llm.py    # FakeClient (tests) and DemoClient (scripted demo conversations)
@@ -82,7 +82,16 @@ tests/           # pytest, no network or API key needed
 
 ## Security note
 
-The sandbox is meant for a local, single-user tool. The AST check and process isolation stop the obvious attacks (imports, file access, endless loops), but Python is hard to sandbox completely. For a public multi-user service, also run the code in a container or microVM with no network and no secrets in its environment.
+Treat this as a **local tool for your own files**. What the code process gets:
+
+| Layer | What it stops | Limit |
+|-------|---------------|-------|
+| AST blocklist | imports, `open`, `eval`, dunder tricks, known file readers (`pd.read_*`, `np.loadtxt`, ...), `pd.io.common.os` style routes | A blocklist can't be complete. Python libraries have many ways to reach the filesystem. |
+| Clean environment | API keys and other secrets (`*KEY*`, `*TOKEN*`, `*SECRET*`, ...) are removed before the code process starts | A key exported in your shell is still readable from the main server process's `/proc/<pid>/environ` by code that gets past the blocklist. Prefer putting keys in `.env`. |
+| Memory and CPU caps | one huge dataframe operation taking down the machine (`MemoryError` instead) | Linux/macOS only. On Windows only the timeout applies. |
+| Timeout | endless loops | |
+
+Before untrusted users or real data go near it, run the code process in a container or microVM as a separate low-privilege user, with a **read-only filesystem holding only the uploaded CSV**, no network, and memory/CPU limits. The numpy file readers, the environment leak and the memory cap were all found by people reviewing this sandbox. Thank you.
 
 ## Run tests
 

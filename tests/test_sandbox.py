@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import os
+import sys
+
 import pandas as pd
 import pytest
 
-from analyst.sandbox import UnsafeCodeError, run_code, validate_code
+import analyst.sandbox as sandbox
+from analyst.sandbox import UnsafeCodeError, is_secret_env, run_code, validate_code
 
 DF = pd.DataFrame({"region": ["Lagos", "Abuja", "Lagos"], "revenue": [100, 50, 25]})
 
@@ -24,6 +28,17 @@ DF = pd.DataFrame({"region": ["Lagos", "Abuja", "Lagos"], "revenue": [100, 50, 2
     "df.query('revenue > 1')",
     "plt.savefig('/tmp/x.png')",
     "__import__('os').system('ls')",
+    # numpy / matplotlib file readers (found in review: np.loadtxt could read /etc/passwd)
+    "np.loadtxt('/etc/passwd', dtype=str)",
+    "np.genfromtxt('/etc/passwd', dtype=str)",
+    "np.fromfile('/etc/hostname')",
+    "np.load('x.npy')",
+    "plt.imread('/etc/passwd')",
+    "pd.ExcelFile('/etc/passwd')",
+    # reaching os through library internals
+    "pd.io.common.os.environ",
+    "np.lib.format",
+    "pd.compat.os",
 ])
 def test_validate_blocks_dangerous_code(code):
     with pytest.raises(UnsafeCodeError):
@@ -75,3 +90,24 @@ def test_run_does_not_mutate_original_dataframe():
 def test_nan_values_are_json_safe():
     res = run_code("result = pd.DataFrame({'a': [1.0, None]})", DF)
     assert res.table and res.table["rows"] == [[1.0], [None]]
+
+
+def test_secret_env_names_are_detected():
+    for name in ["GEMINI_API_KEY", "GROQ_API_KEY", "GITHUB_TOKEN", "DB_PASSWORD", "AWS_SECRET_ACCESS_KEY"]:
+        assert is_secret_env(name)
+    assert not is_secret_env("PATH") and not is_secret_env("LLM_PROVIDER")
+
+
+def test_code_process_never_sees_api_keys(monkeypatch):
+    """Even if a future blocklist bypass reaches os.environ, the key is not there."""
+    monkeypatch.setenv("GEMINI_API_KEY", "test-secret-value")
+    monkeypatch.setattr(sandbox, "validate_code", lambda code: None)  # simulate a bypass
+    res = run_code('result = str(pd.io.common.os.environ.get("GEMINI_API_KEY"))', DF)
+    assert res.ok and "test-secret-value" not in res.text
+    assert os.environ["GEMINI_API_KEY"] == "test-secret-value"  # the app itself keeps it
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="memory limits use the Unix resource module")
+def test_memory_hungry_code_fails_cleanly():
+    res = run_code("result = np.ones((30000, 30000)).sum()", DF)  # ~7 GB, over the 2 GB cap
+    assert not res.ok and "MemoryError" in (res.error or "")

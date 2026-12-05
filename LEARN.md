@@ -65,8 +65,10 @@ Two layers in `analyst/sandbox.py`:
 
 - **Static check (`validate_code`)**: Python's `ast` module parses the code into a tree without running it. We walk the tree and reject `import`, names like `eval`, `exec`, `open`, `getattr`, anything starting with `__`, and pandas methods that touch files (`read_csv`, `to_csv`, ...). Think of it as a Form Request for code.
 - **Isolated run (`run_code`)**: the code runs in a separate process with a tiny set of built-ins and a timeout (`CODE_TIMEOUT`, default 15s). An infinite loop gets killed instead of freezing the server. The child gets a copy of the DataFrame, so it can't change the original.
+- **Clean environment**: before the process starts, `_secrets_hidden()` removes every environment variable that looks like a secret (`GEMINI_API_KEY`, `*_TOKEN`, ...), so model-written code can't find your API key even if it reaches `os.environ`. In Laravel terms: never let a queued job for untrusted input see your `.env`.
+- **Resource caps**: on Linux/macOS the process gets a memory cap (`CODE_MEMORY_MB`, default 2048) and a CPU cap. A huge `merge` fails with a `MemoryError` that goes back to the model like any other error, instead of taking down the machine.
 
-This is fine for a local tool. A public service would also need an OS-level sandbox (Docker with no network, gVisor, Firecracker), because Python has too many escape hatches to block them all by name.
+Reviewers found real gaps in the first version: `np.loadtxt('/etc/passwd')` slipped past the blocklist, and `pd.io.common.os.environ` exposed the API key. Both are now blocked and tested. The lesson is that a blocklist only ever catches what you thought of. The real fix is an OS-level jail: a container as a separate user, with a read-only filesystem holding only the uploaded CSV and no network.
 
 ## 5. Testing without an API key
 

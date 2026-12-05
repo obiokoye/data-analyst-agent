@@ -4,12 +4,16 @@ The model writes Python; we must never trust it. Two layers of defence:
 
 1. Static check (validate_code): parse the code into an AST and reject imports,
    dunder access (`__class__`, `__import__` ...), dangerous built-ins
-   (eval, exec, open ...) and pandas methods that touch files or the network.
-2. Isolated run (run_code): execute in a separate process with a small set of
-   built-ins and a hard timeout, so an infinite loop can't freeze the app.
+   (eval, exec, open ...), pandas/numpy functions that touch files, and paths to
+   modules like os/sys/io that hide inside library internals.
+2. Isolated run (run_code): execute in a separate process that
+   - starts with a clean environment (no API keys or other secrets),
+   - has memory and CPU limits (Linux/macOS), and
+   - is killed after a timeout, so an endless loop can't freeze the app.
 
-This is good enough for a local analysis tool. For a multi-tenant service you
-would add an OS-level sandbox (container, gVisor, Firecracker) on top.
+A blocklist can never be complete, so this is a local, single-user tool. Before
+untrusted users or real data go near it, run the code in a container or microVM
+with a read-only filesystem holding only the uploaded CSV and no network.
 """
 
 from __future__ import annotations
@@ -19,8 +23,11 @@ import base64
 import builtins
 import io
 import multiprocessing as mp
+import os
+import threading
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Iterator
 
 import pandas as pd
 
@@ -29,12 +36,27 @@ BLOCKED_NAMES = {
     "getattr", "setattr", "delattr", "breakpoint", "help", "exit", "quit",
     "__import__", "memoryview", "type", "object", "super",
 }
-# pandas / matplotlib methods that read or write files, run shell, or eval strings.
+# pandas / numpy / matplotlib functions that read or write files, run shell, or eval strings,
+# plus module names that let code reach os/sys through library internals (pd.io.common.os).
 BLOCKED_ATTRS = {
+    # pandas writers, and readers that don't start with read_
     "to_csv", "to_excel", "to_json", "to_html", "to_pickle", "to_parquet", "to_sql",
     "to_feather", "to_hdf", "to_stata", "to_clipboard", "to_latex", "to_markdown",
-    "to_xml", "to_orc", "savefig", "imsave", "eval", "query", "system", "popen",
+    "to_xml", "to_orc", "ExcelFile", "ExcelWriter", "HDFStore",
+    # numpy file I/O
+    "loadtxt", "genfromtxt", "fromfile", "fromregex", "load", "save", "savez",
+    "savez_compressed", "savetxt", "tofile", "memmap", "DataSource",
+    # matplotlib file I/O
+    "savefig", "imsave", "imread",
+    # string evaluation and shell access
+    "eval", "query", "system", "popen",
+    # doorways to the OS through library internals
+    "io", "os", "sys", "subprocess", "environ", "builtins", "ctypes", "shutil", "pathlib",
+    "lib", "testing", "compat", "util", "utils",
 }
+# Environment variables whose names contain any of these never reach the code process.
+SECRET_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH", "DATABASE_URL")
+MEMORY_LIMIT_MB = int(os.getenv("CODE_MEMORY_MB", "2048"))
 SAFE_BUILTINS = {
     name: getattr(builtins, name)
     for name in (
@@ -175,9 +197,61 @@ def _execute(code: str, df: pd.DataFrame) -> RunResult:
     return RunResult(ok=True, text=text, table=_to_table(value), chart_png=chart, stdout=printed.getvalue())
 
 
-def _child(conn: Any, code: str, df: pd.DataFrame) -> None:
+def is_secret_env(name: str) -> bool:
+    upper = name.upper()
+    return any(marker in upper for marker in SECRET_MARKERS)
+
+
+_env_lock = threading.Lock()
+
+
+@contextmanager
+def _secrets_hidden() -> Iterator[None]:
+    """Temporarily remove secret env vars while a process starts, so it never inherits them.
+
+    A new process copies the environment when it starts (on Linux it stays readable in
+    /proc/self/environ), so clearing it inside the child alone is not enough.
+    """
+    with _env_lock:
+        saved = {k: os.environ.pop(k) for k in list(os.environ) if is_secret_env(k)}
+        try:
+            yield
+        finally:
+            os.environ.update(saved)
+
+
+def _apply_limits(timeout: float) -> None:
+    """In the child: drop any secrets left in the environment, then cap memory and CPU."""
+    for key in [k for k in os.environ if is_secret_env(k)]:
+        del os.environ[key]
     try:
+        import resource
+    except ImportError:  # Windows: only the timeout applies (use a container in production)
+        return
+    limit = MEMORY_LIMIT_MB * 1024 * 1024
+    for name in ("RLIMIT_AS", "RLIMIT_DATA"):  # macOS may refuse RLIMIT_AS
+        res = getattr(resource, name, None)
+        if res is None:
+            continue
+        try:
+            resource.setrlimit(res, (limit, limit))
+            break
+        except (ValueError, OSError):
+            continue
+    cpu = int(timeout) + 2
+    try:
+        resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
+    except (ValueError, OSError):
+        pass
+
+
+def _child(conn: Any, code: str, df: pd.DataFrame, timeout: float) -> None:
+    try:
+        _apply_limits(timeout)
         conn.send(_execute(code, df))
+    except MemoryError:
+        conn.send(RunResult(ok=False, error=f"MemoryError: the code needed more than {MEMORY_LIMIT_MB} MB. "
+                                            "Use fewer rows or columns, or aggregate first."))
     except Exception as exc:  # pragma: no cover - last-resort safety net
         conn.send(RunResult(ok=False, error=f"{type(exc).__name__}: {exc}"))
     finally:
@@ -203,11 +277,17 @@ def run_code(code: str, df: pd.DataFrame, timeout: float = 15.0) -> RunResult:
 
     ctx = _context()
     parent, child = ctx.Pipe(duplex=False)
-    proc = ctx.Process(target=_child, args=(child, code, df), daemon=True)
-    proc.start()
+    proc = ctx.Process(target=_child, args=(child, code, df, timeout), daemon=True)
+    with _secrets_hidden():  # the child (and the forkserver it comes from) never sees API keys
+        proc.start()
     child.close()
     if parent.poll(timeout):
-        result: RunResult = parent.recv()
+        try:
+            result: RunResult = parent.recv()
+        except EOFError:  # the process died without answering, e.g. stopped by a resource limit
+            proc.join(1)
+            return RunResult(ok=False, error="The code process was stopped by a resource limit "
+                                             "(memory or CPU). Try a lighter approach.")
         proc.join(1)
         return result
     proc.kill()
